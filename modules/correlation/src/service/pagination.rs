@@ -94,15 +94,15 @@ impl VerdictEvidence {
 fn eligible_evidence(sbom_id: Uuid) -> Select<correlation_evidence_detail::Entity> {
     correlation_evidence_detail::Entity::find()
         .filter(correlation_evidence_detail::Column::SbomId.eq(sbom_id))
-        .filter(
-            correlation_evidence_detail::Column::AdvisoryId.in_subquery(
-                advisory::Entity::find()
-                    .select_only()
-                    .column(advisory::Column::Id)
-                    .filter(advisory::Column::Deprecated.eq(false))
-                    .into_query(),
-            ),
-        )
+        .filter(Expr::exists(
+            advisory::Entity::find()
+                .filter(Expr::col((advisory::Entity, advisory::Column::Id)).equals((
+                    correlation_evidence_detail::Entity,
+                    correlation_evidence_detail::Column::AdvisoryId,
+                )))
+                .filter(Expr::cust("advisory.deprecated IS NOT TRUE"))
+                .into_query(),
+        ))
 }
 
 /// Select evidence for an SBOM, applying optional node and vulnerability filters.
