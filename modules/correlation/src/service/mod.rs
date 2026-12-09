@@ -136,7 +136,7 @@ impl QueryMetadata {
                     .select_only()
                     .column(advisory::Column::Id)
                     .filter(advisory::Column::Id.is_in(ids))
-                    .filter(advisory::Column::Deprecated.eq(false))
+                    .filter(Expr::cust("advisory.deprecated IS NOT TRUE"))
                     .into_tuple::<Uuid>()
                     .all(connection)
                     .instrument(info_span!("loading eligible advisories"))
