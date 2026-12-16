@@ -1,11 +1,28 @@
 use anyhow::{Context, ensure};
-use openid::{Claims, Client, CompactJson, Config, Discovered};
+use openid::{Claims, Client, CompactJson, Config, Discovered, jwks_insecure, jwks_with_max_size};
 use reqwest::{ClientBuilder, redirect::Policy};
 use url::Url;
 
+// Match openid's limit for provider metadata.
+const MAX_DISCOVERY_BYTES: usize = 1024 * 1024;
+
+fn is_cognito_issuer(issuer: &Url) -> bool {
+    let Some((service, domain)) = issuer.host_str().and_then(|host| host.split_once('.')) else {
+        return false;
+    };
+    let Some((region, suffix)) = domain.split_once('.') else {
+        return false;
+    };
+    matches!(service, "cognito-idp" | "issuer-cognito-idp")
+        && !region.is_empty()
+        && matches!(suffix, "amazonaws.com" | "amazonaws.com.cn")
+}
+
 /// Discovers an OIDC issuer, fetches its signing keys, and builds an OpenID client.
 ///
-/// HTTPS issuers use the library's discovery flow over HTTPS. Set `allow_http`
+/// Cognito uses issuer-relative discovery because its RFC 8414 path can return 400.
+/// Cognito discovery and signing-key requests require HTTPS and disable redirects.
+/// Other HTTPS issuers use the library's discovery flow. Set `allow_http`
 /// only for trusted HTTP issuers. For those issuers, the discovery document must
 /// report the configured issuer exactly, the signing keys must share its origin,
 /// and the HTTP client disables redirect following.
@@ -21,9 +38,15 @@ pub(crate) async fn discover<C: Claims + CompactJson>(
     issuer: Url,
     allow_http: bool,
 ) -> anyhow::Result<Client<Discovered, C>> {
-    if issuer.scheme() == "https" {
+    let https = issuer.scheme() == "https";
+    let builder = if https {
+        builder.https_only(true)
+    } else {
+        builder
+    };
+    if https && !is_cognito_issuer(&issuer) {
         return Ok(Client::discover_with_client(
-            builder.https_only(true).build()?,
+            builder.build()?,
             client_id,
             client_secret,
             None,
@@ -33,7 +56,7 @@ pub(crate) async fn discover<C: Claims + CompactJson>(
     }
 
     ensure!(
-        allow_http && issuer.scheme() == "http",
+        https || (allow_http && issuer.scheme() == "http"),
         "OIDC issuer must use HTTPS unless HTTP is explicitly enabled: {issuer}"
     );
 
@@ -51,8 +74,6 @@ pub(crate) async fn discover<C: Claims + CompactJson>(
         "OIDC discovery returned HTTP {}",
         response.status()
     );
-    // Match openid's limit for provider metadata.
-    const MAX_DISCOVERY_BYTES: usize = 1024 * 1024;
     let mut metadata = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(
@@ -67,12 +88,20 @@ pub(crate) async fn discover<C: Claims + CompactJson>(
         config.issuer == issuer,
         "OIDC discovery issuer did not match {issuer}"
     );
-    ensure!(
-        config.jwks_uri.origin() == issuer.origin(),
-        "OIDC signing keys must use the same origin as the HTTP issuer"
-    );
-
-    let keys = openid::jwks_insecure(&http, config.jwks_uri.clone()).await?;
+    let keys = if https {
+        ensure!(
+            config.authorization_endpoint.scheme() == "https"
+                && config.token_endpoint.scheme() == "https",
+            "OIDC authorization and token endpoints must use HTTPS"
+        );
+        jwks_with_max_size(&http, config.jwks_uri.clone(), MAX_DISCOVERY_BYTES).await?
+    } else {
+        ensure!(
+            config.jwks_uri.origin() == issuer.origin(),
+            "OIDC signing keys must use the same origin as the HTTP issuer"
+        );
+        jwks_insecure(&http, config.jwks_uri.clone()).await?
+    };
     let mut client = Client::new(
         config.into(),
         client_id,
@@ -81,7 +110,9 @@ pub(crate) async fn discover<C: Claims + CompactJson>(
         http,
         Some(keys),
     );
-    client.allow_insecure_endpoints();
+    if !https {
+        client.allow_insecure_endpoints();
+    }
     Ok(client)
 }
 
@@ -90,8 +121,147 @@ mod tests {
     use super::*;
     use actix_web::{App, HttpResponse, HttpServer, web};
     use openid::StandardClaims;
+    use openssl::{
+        asn1::Asn1Time,
+        hash::MessageDigest,
+        pkey::PKey,
+        rsa::Rsa,
+        ssl::{SslAcceptor, SslAcceptorBuilder, SslMethod},
+        x509::{
+            X509, X509NameBuilder,
+            extension::{ExtendedKeyUsage, SubjectAlternativeName},
+        },
+    };
+    use reqwest::Certificate;
     use serde_json::json;
     use std::net::TcpListener;
+
+    fn test_tls(host: &str) -> anyhow::Result<(SslAcceptorBuilder, Certificate)> {
+        let key = PKey::from_rsa(Rsa::generate(2048)?)?;
+        let mut name = X509NameBuilder::new()?;
+        name.append_entry_by_text("CN", host)?;
+        let name = name.build();
+        let mut cert = X509::builder()?;
+        cert.set_version(2)?;
+        cert.set_subject_name(&name)?;
+        cert.set_issuer_name(&name)?;
+        cert.set_pubkey(&key)?;
+        cert.set_not_before(Asn1Time::days_from_now(0)?.as_ref())?;
+        cert.set_not_after(Asn1Time::days_from_now(1)?.as_ref())?;
+        let san = SubjectAlternativeName::new()
+            .dns(host)
+            .build(&cert.x509v3_context(None, None))?;
+        cert.append_extension(san)?;
+        cert.append_extension(ExtendedKeyUsage::new().server_auth().build()?)?;
+        cert.sign(&key, MessageDigest::sha256())?;
+        let cert = cert.build();
+
+        let mut tls = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
+        tls.set_certificate(&cert)?;
+        tls.set_private_key(&key)?;
+        Ok((tls, Certificate::from_der(&cert.to_der()?)?))
+    }
+
+    #[actix_web::test]
+    async fn cognito_discovers_issuer_relative_metadata_over_https() -> anyhow::Result<()> {
+        let host = "cognito-idp.us-east-1.amazonaws.com";
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let base = format!("https://{host}:{}", addr.port());
+        let server_base = base.clone();
+        let (tls, cert) = test_tls(host)?;
+        let server = HttpServer::new(move || {
+            let base = server_base.clone();
+            App::new()
+                .route(
+                    "/.well-known/openid-configuration/{pool}",
+                    web::get().to(|| async { HttpResponse::BadRequest().finish() }),
+                )
+                .route(
+                    "/{pool}/.well-known/openid-configuration",
+                    web::get().to(move |pool: web::Path<String>| {
+                        let base = base.clone();
+                        async move {
+                            let issuer = match pool.as_str() {
+                                "wrong-issuer" => format!("{base}/other"),
+                                _ => format!("{base}/{pool}"),
+                            };
+                            let jwks = match pool.as_str() {
+                                "http-keys" => format!("http://{host}:{}/keys", addr.port()),
+                                "redirect-keys" => format!("{base}/redirect-keys"),
+                                _ => format!("{base}/keys"),
+                            };
+                            HttpResponse::Ok().json(json!({
+                                "issuer": issuer,
+                                "jwks_uri": jwks,
+                                "authorization_endpoint": format!("{base}/authorize"),
+                                "token_endpoint": format!("{base}/token"),
+                                "response_types_supported": ["code"]
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/keys",
+                    web::get().to(|| async { HttpResponse::Ok().json(json!({"keys": []})) }),
+                )
+                .route(
+                    "/redirect-keys",
+                    web::get().to(|| async {
+                        HttpResponse::TemporaryRedirect()
+                            .append_header(("Location", "/keys"))
+                            .finish()
+                    }),
+                )
+        })
+        .workers(1)
+        .listen_openssl(listener, tls)?
+        .run();
+        let handle = server.handle();
+        actix_web::rt::spawn(server);
+
+        let builder = || {
+            ClientBuilder::new()
+                .tls_certs_only([cert.clone()])
+                .no_proxy()
+                .resolve(host, addr)
+        };
+        let issuer = Url::parse(&format!("{base}/us-east-1_example"))?;
+        let rfc8414 = Client::<Discovered, StandardClaims>::discover_with_client(
+            builder().build()?,
+            "test-client".into(),
+            None,
+            None,
+            issuer.clone(),
+        )
+        .await
+        .err();
+        assert!(
+            matches!(&rfc8414, Some(openid::error::Error::Http(error)) if error.status() == Some(reqwest::StatusCode::BAD_REQUEST)),
+            "expected HTTP 400 from the RFC 8414 path, got {rfc8414:?}"
+        );
+
+        let client = discover::<StandardClaims>(
+            builder(),
+            "test-client".into(),
+            None,
+            issuer.clone(),
+            false,
+        )
+        .await?;
+        assert_eq!(client.config().issuer, issuer);
+
+        for pool in ["wrong-issuer", "http-keys", "redirect-keys"] {
+            let issuer = Url::parse(&format!("{base}/{pool}"))?;
+            let result =
+                discover::<StandardClaims>(builder(), "test-client".into(), None, issuer, false)
+                    .await;
+            assert!(result.is_err(), "expected discovery to fail for {pool}");
+        }
+
+        handle.stop(false).await;
+        Ok(())
+    }
 
     #[actix_web::test]
     async fn http_discovery_requires_opt_in_and_matching_metadata() -> anyhow::Result<()> {
